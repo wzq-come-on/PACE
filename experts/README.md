@@ -47,6 +47,12 @@ checkpoint directories reported for the paper are:
 | MKG-W | `configs/MKG-W.yaml` | `outputs/MKG-W/checkpoint-12220` |
 | MKG-Y | `configs/MKG-Y.yaml` | `outputs/MKG-Y-b2-lr57e5/checkpoint-12654` |
 
+The YAML files are templates with an anonymized base language model path.
+Set `model_name` to the actual model directory used by the corresponding
+checkpoint. This exporter also expects the checkpoint-loading helper
+`checkpoint_utils.py` from the prepared K-ON environment. The helper, base
+model weights and preprocessed benchmark files are external dependencies.
+
 ```bash
 KON_ROOT=/path/to/K-ON CKPT_ROOT=/path/to/K-ON/outputs \
     bash scripts/01_export_kon_scores.sh

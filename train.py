@@ -1,14 +1,12 @@
-"""Train/evaluate the PACE controller on frozen expert scores."""
-from __future__ import annotations
+"""Fit and evaluate PACE using frozen scores and shared query contracts."""
 import argparse
 import json
 from pathlib import Path
 import numpy as np
 import torch
-from torch import nn
+from torch.nn import functional as F
 from data import load_part
-from pace import (Gate, FEATURE_NAMES_BY_COUNT, align_block, filter_block,
-                  profile, fused_scores, ranks, negatives)
+from pace import PACE, align_block, filter_block, fused_scores, negatives, ranks, validate_interval
 from selection import ALPHAS, choose_alpha, metric_dict
 
 
@@ -17,135 +15,148 @@ def blocks(args, split):
         semantic, structural, contract = load_part(args.data_root, args.dataset, split, direction)
         for start in range(0, len(semantic), args.row_batch):
             stop = min(start + args.row_batch, len(semantic))
-            k, l = [torch.from_numpy(np.array(x[start:stop], dtype=np.float32, copy=True)).to(args.device)
-                    for x in (semantic, structural)]
-            if not torch.isfinite(k).all() or not torch.isfinite(l).all():
-                raise ValueError("Raw scores must be finite; supply exclusions through contract.npz")
-            # Preserve the original filtered-feature protocol and operation order.
-            filter_block(k, contract, start)
-            filter_block(l, contract, start)
-            k, l = align_block(k, l)
-            if (torch.isfinite(k).sum(1) < 2).any():
+            semantic_batch, structural_batch = [
+                torch.from_numpy(np.array(values[start:stop], dtype=np.float32, copy=True)).to(args.device)
+                for values in (semantic, structural)
+            ]
+            if not torch.isfinite(semantic_batch).all() or not torch.isfinite(structural_batch).all():
+                raise ValueError("Raw scores must be finite; specify exclusions in contract.npz")
+            for values in (semantic_batch, structural_batch):
+                filter_block(values, contract, start)
+            semantic_batch, structural_batch = align_block(semantic_batch, structural_batch)
+            if (torch.isfinite(semantic_batch).sum(1) < 2).any():
                 raise ValueError("Each query needs at least two legal candidates after filtering")
             target = torch.as_tensor(contract["target"][start:stop], dtype=torch.long, device=args.device)
-            yield k, l, target
+            yield semantic_batch, structural_batch, target
 
 
-@torch.inference_mode()
-def prepare_training(args):
-    features, cubes = [], []
-    for k, l, target in blocks(args, "train"):
-        features.append(profile(k, l, args.features).cpu().numpy())
-        cubes.append(np.stack([ranks(fused_scores(k, l, float(a)), target).cpu().numpy()
-                               for a in ALPHAS]))
-    raw, cube = np.concatenate(features), np.concatenate(cubes, axis=1)
-    selected, selection = choose_alpha(cube, np.ones(cube.shape[1], dtype=bool))
-    anchor = float(selected if args.anchor_alpha is None else args.anchor_alpha)
-    radius = args.gate_radius
-    if radius is None:
-        radius = min(0.2, anchor, 1.0 - anchor)
-    if not 0 <= anchor <= 1 or radius < 0:
-        raise ValueError("Anchor must be in [0, 1] and radius must be nonnegative")
-    # Do not silently clip user-specified sensitivity settings.
-    # The original bounded parameterization is preserved even outside [0,1].
-    # The released main table uses the structural-led negative rule: the
-    # structural expert's top candidate, falling back to its runner-up when both
-    # experts agree on top-1.  ``anchor_hard`` is the alternative rule that picks
-    # the strongest legal non-target under the fixed anchor fusion.
-    gaps = []
-    for k, l, target in blocks(args, "train"):
-        _, gap = negatives(k, l, target, anchor, args.negative_rule)
-        gaps.append(gap.cpu().numpy())
-    mean, std = raw.mean(0), raw.std(0)
-    std[std < 1e-6] = 1.0
-    return (raw - mean) / std, np.concatenate(gaps), mean, std, anchor, radius, selection
+@torch.no_grad()
+def select_training_anchor(args):
+    cubes = [np.stack([ranks(fused_scores(semantic, structural, float(alpha)), target).cpu().numpy()
+                       for alpha in ALPHAS])
+             for semantic, structural, target in blocks(args, "train")]
+    cube = np.concatenate(cubes, axis=1)
+    anchor, metrics = choose_alpha(cube, np.ones(cube.shape[1], dtype=bool))
+    return round(float(anchor), 1), metrics
 
 
-@torch.inference_mode()
-def evaluate(args, model, mean, std, anchor, radius):
-    all_ranks, all_alpha = [], []
-    for k, l, target in blocks(args, "test"):
-        raw = profile(k, l, args.features).cpu().numpy()
-        x = torch.from_numpy((raw - mean) / std).to(args.device)
-        alpha = model(x, anchor, radius, True)
-        all_ranks.append(ranks(fused_scores(k, l, alpha[:, None]), target).cpu().numpy())
+@torch.no_grad()
+def prepare_training(args, model):
+    chunks = {name: [] for name in ("global_vec", "tokens", "mask")}
+    gaps, negative_ids = [], []
+    for semantic, structural, target in blocks(args, "train"):
+        cached = model.cache(semantic, structural)
+        for name in chunks:
+            chunks[name].append(cached[name].cpu())
+        negative, pair = negatives(semantic, structural, target, model.anchor)
+        negative_ids.append(negative.cpu())
+        gaps.append(pair.cpu())
+    return ({name: torch.cat(values) for name, values in chunks.items()},
+            torch.cat(gaps), torch.cat(negative_ids))
+
+
+@torch.no_grad()
+def evaluate(args, model):
+    model.eval()
+    all_ranks, all_alpha, anchor_ranks = [], [], []
+    for semantic, structural, target in blocks(args, "test"):
+        alpha = model(model.cache(semantic, structural))
+        all_ranks.append(ranks(fused_scores(semantic, structural, alpha[:, None]), target).cpu().numpy())
+        anchor_ranks.append(ranks(fused_scores(semantic, structural, model.anchor), target).cpu().numpy())
         all_alpha.append(alpha.cpu().numpy())
-    return np.concatenate(all_ranks), np.concatenate(all_alpha)
+    return np.concatenate(all_ranks), np.concatenate(all_alpha), np.concatenate(anchor_ranks)
 
 
 def run(args):
-    if args.epochs < 1 or args.batch_size < 1 or args.row_batch < 1 or args.loss_temperature <= 0:
-        raise ValueError("Epochs, batch sizes and loss temperature must be positive")
+    if min(args.epochs, args.batch_size, args.row_batch) < 1:
+        raise ValueError("Epochs and batch sizes must be positive")
+    numeric = (args.lr, args.weight_decay, args.anchor_penalty, args.loss_temperature)
+    if not np.isfinite(numeric).all() or args.lr <= 0 or args.loss_temperature <= 0:
+        raise ValueError("Learning rate and temperature must be finite and positive")
+    if args.weight_decay < 0 or args.anchor_penalty < 0:
+        raise ValueError("Weight decay and anchor penalty must be nonnegative")
+    output = Path(args.output_dir)
+    output.mkdir(parents=True, exist_ok=False)
+    torch.set_num_threads(args.cpu_threads)
+    selection = None
+    anchor = args.anchor_alpha
+    if anchor is None:
+        anchor, selection = select_training_anchor(args)
+    radius = args.gate_radius
+    if radius is None:
+        radius = min(0.2, anchor, 1.0 - anchor)
+    validate_interval(anchor, radius)
     np.random.seed(args.seed)
     torch.manual_seed(args.seed)
-    x, d, mean, std, anchor, radius, selected = prepare_training(args)
-    model = Gate(args.features, "bounded-mlp").to(args.device)
-    opt = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    xx, dd = torch.from_numpy(x), torch.from_numpy(d)
-    generator = torch.Generator().manual_seed(args.seed)
+    model = PACE(anchor, radius).to(args.device)
+    cached, gaps, negative_ids = prepare_training(args, model)
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    if parameter_count != 17057:
+        raise RuntimeError("Unexpected encoder and controller parameter count")
+    optimizer = torch.optim.Adam(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    orders = torch.Generator().manual_seed(args.seed)
     model.train()
     for epoch in range(args.epochs):
-        total = 0.0
-        for bi in torch.randperm(len(xx), generator=generator).split(args.batch_size):
-            xb, db = xx[bi].to(args.device), dd[bi].to(args.device)
-            alpha = model(xb, anchor, radius, True)
-            gap = (1 - alpha) * db[:, 0] + alpha * db[:, 1]
-            loss = nn.functional.softplus(-gap / args.loss_temperature).mean()
-            loss = loss + args.anchor_penalty * ((alpha - anchor) ** 2).mean()
-            opt.zero_grad()
+        total_loss = 0.0
+        for indices in torch.randperm(len(gaps), generator=orders).split(args.batch_size):
+            batch = {name: values[indices].to(args.device) for name, values in cached.items()}
+            pair = gaps[indices].to(args.device)
+            alpha = model(batch)
+            gap = (1 - alpha) * pair[:, 0] + alpha * pair[:, 1]
+            loss = F.softplus(-gap / args.loss_temperature).mean()
+            loss = loss + args.anchor_penalty * (alpha - anchor).square().mean()
+            if not torch.isfinite(loss):
+                raise RuntimeError("Nonfinite training loss")
+            optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            opt.step()
-            total += float(loss.detach()) * len(bi)
-        print(f"epoch={epoch + 1} loss={total / len(xx):.6f}", flush=True)
-    model.eval()
-    rank, alpha = evaluate(args, model, mean, std, anchor, radius)
-    out = Path(args.output_dir)
-    out.mkdir(parents=True, exist_ok=True)
-    config = {"dataset": args.dataset, "seed": args.seed,
-              "features": list(FEATURE_NAMES_BY_COUNT[args.features]),
-              "controller": [args.features, 16, 1],
-              "parameters": sum(p.numel() for p in model.parameters()),
-              "anchor_alpha": anchor,
-              "gate_radius": radius, "negative_rule": args.negative_rule,
-              "epochs": args.epochs, "batch_size": args.batch_size,
-              "lr": args.lr, "weight_decay": args.weight_decay,
-              "anchor_penalty": args.anchor_penalty, "loss_temperature": args.loss_temperature,
-              "anchor_selection": "train" if args.anchor_alpha is None else "explicit",
-              "training_selected_anchor_metrics": selected,
-              "feature_protocol": "shared other-answer filter before alignment/profiling",
-              "tie_policy": "pessimistic", "metrics_scale": "fraction"}
-    torch.save({"state_dict": model.state_dict(), "feature_mean": torch.from_numpy(mean.copy()),
-                "feature_std": torch.from_numpy(std.copy()), "config": config}, out / "controller.pt")
-    np.save(out / "test_ranks.npy", rank)
-    np.save(out / "test_alpha.npy", alpha)
-    result = {"config": config, "metrics": metric_dict(rank)}
-    (out / "metrics.json").write_text(json.dumps(result, indent=2) + "\n")
+            optimizer.step()
+            total_loss += float(loss.detach()) * len(indices)
+        print(f"epoch={epoch + 1} loss={total_loss / len(gaps):.6f}", flush=True)
+    if any(not torch.isfinite(parameter).all() for parameter in model.parameters()):
+        raise RuntimeError("Nonfinite trained parameters")
+    rank, alpha, anchor_rank = evaluate(args, model)
+    config = dict(dataset=args.dataset, seed=args.seed, profile="distributional_geometric",
+                  fourier_dimensions=64, bandwidths=[0.5, 1, 2, 4], fourier_seed=20261202,
+                  top_k=15, token_slots=48, token_dimensions=4, profile_dimensions=64,
+                  controller=[64, 16, 1], parameters=parameter_count,
+                  anchor_alpha=anchor, gate_radius=radius, negative_rule="anchor_hard",
+                  anchor_selection="train" if args.anchor_alpha is None else "explicit",
+                  training_selected_anchor_metrics=selection,
+                  epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+                  weight_decay=args.weight_decay, anchor_penalty=args.anchor_penalty,
+                  loss_temperature=args.loss_temperature,
+                  feature_protocol="shared other-answer filter before alignment and profiling",
+                  query_order="head_then_tail", tie_policy="pessimistic", metrics_scale="fraction")
+    torch.save(dict(state_dict=model.state_dict(), config=config), output / "controller.pt")
+    np.save(output / "train_negative_ids.npy", negative_ids.numpy())
+    np.save(output / "test_ranks.npy", rank)
+    np.save(output / "test_alpha.npy", alpha)
+    np.save(output / "anchor_test_ranks.npy", anchor_rank)
+    result = dict(config=config, metrics=metric_dict(rank), anchor_metrics=metric_dict(anchor_rank))
+    (output / "metrics.json").write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(result, indent=2))
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--data-root", type=Path, required=True)
-    p.add_argument("--dataset", required=True)
-    p.add_argument("--features", type=int, choices=(5, 7), default=5,
-                   help="5 keeps the dispersion-free profile, 7 is the manuscript phi(q)")
-    p.add_argument("--negative-rule", choices=("structural_historical", "anchor_hard"),
-                   default="structural_historical",
-                   help="structural_historical reproduces the paper's tables; "
-                        "anchor_hard selects the hardest legal non-target under the anchor fusion")
-    p.add_argument("--output-dir", type=Path, default=Path("outputs/pace"))
-    p.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
-    p.add_argument("--seed", type=int, default=20260904)
-    p.add_argument("--epochs", type=int, default=80)
-    p.add_argument("--batch-size", type=int, default=4096)
-    p.add_argument("--row-batch", type=int, default=256)
-    p.add_argument("--lr", type=float, default=1e-3)
-    p.add_argument("--weight-decay", type=float, default=1e-4)
-    p.add_argument("--anchor-penalty", type=float, default=0.05)
-    p.add_argument("--loss-temperature", type=float, default=0.2)
-    p.add_argument("--anchor-alpha", type=float, help="If omitted, select on training queries")
-    p.add_argument("--gate-radius", type=float, help="If omitted, min(0.2, anchor, 1-anchor)")
-    return p
+    argument_parser = argparse.ArgumentParser(description=__doc__)
+    argument_parser.add_argument("--data-root", type=Path, required=True)
+    argument_parser.add_argument("--dataset", required=True)
+    argument_parser.add_argument("--output-dir", type=Path, required=True)
+    argument_parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
+    argument_parser.add_argument("--seed", type=int, default=20260904)
+    argument_parser.add_argument("--epochs", type=int, default=80)
+    argument_parser.add_argument("--batch-size", type=int, default=4096)
+    argument_parser.add_argument("--row-batch", type=int, default=128)
+    argument_parser.add_argument("--cpu-threads", type=int, default=2)
+    argument_parser.add_argument("--lr", type=float, default=0.001)
+    argument_parser.add_argument("--weight-decay", type=float, default=0.0001)
+    argument_parser.add_argument("--anchor-penalty", type=float, default=0.05)
+    argument_parser.add_argument("--loss-temperature", type=float, default=0.2)
+    argument_parser.add_argument("--anchor-alpha", type=float,
+                                 help="If omitted, select a fixed anchor using training queries")
+    argument_parser.add_argument("--gate-radius", type=float,
+                                 help="If omitted, use min(0.2, anchor, 1-anchor)")
+    return argument_parser
 
 
 if __name__ == "__main__":

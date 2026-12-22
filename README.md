@@ -1,171 +1,178 @@
 # PACE
 
-Core code for bounded adaptive collaboration of frozen entity predictors.
-PACE operates on two score matrices with a shared candidate entity order;
-it does not update either expert.
+PACE combines candidate scores from two frozen entity predictors. It aligns
+their scores per query, summarizes the paired score distribution and local
+ranking geometry, and learns a bounded structural fusion weight. Both
+predictors retain their original parameters.
 
-## Included
+## Method
 
-- `pace.py`: query-wise alignment, prediction profiling, the 16-unit bounded
-  controller, bounded fusion, and negative selection.
-- `selection.py`: training-query anchor selection and ranking metrics.
-- `data.py`: portable input validation and loading.
-- `train.py`: controller fitting and filtered head/tail evaluation.
-- `experts/`: adapters that export frozen expert scores into the score layout
-  (K-ON semantic, LBMKGC structural) and the contract builder.
-- `configs/`: expert settings used in the paper, one file per benchmark.
-- `scripts/`: end-to-end launchers for the main experiment.
-- `docs/RESULTS.md`: which command reproduces which paper artifact.
-- `examples/make_toy_data.py`: a synthetic input example.
+The global branch averages 64 random Fourier features at bandwidths 0.5, 1,
+2 and 4. A fixed seed of 20261202 generates the shared frequencies and phases.
+The local branch retains the anchor winner, three Top-15 lists, and up to two
+boundary witnesses. Each token contains the structural score, semantic score,
+anchor score gap and gap slope. The cache allocates 48 slots and masks
+duplicates and unused positions.
 
-The controller, alignment, feature construction, fusion and rank operations
-retain the original numerical implementation. Machine monitoring, historical
-sweeps and reporting scratch scripts are omitted. The command line and input
-paths have been made portable.
+The two branches produce a 64-dimensional learned profile. The controller
+uses layers of widths 64, 16 and 1, with a ReLU between the affine layers.
+Its structural weight is `alpha0 + radius * tanh(controller(profile))`.
+The encoder has 16,000 trainable parameters and the controller has 1,057.
+The selected weight applies to every candidate in the query.
 
-The release covers the main comparison. Ablations, sensitivity sweeps and the
-inference-overhead benchmark are not part of this archive.
+Training uses a shared negative for both predictors. For each training query,
+it selects the highest-scoring legal non-target entity under the fixed anchor
+fusion, breaking score ties by candidate index. The anchor and negatives stay
+fixed during a fit. The loss combines a pairwise softplus ranking term with
+a squared penalty on deviation from the anchor.
 
-## Repository layout
+## Files
 
-```text
-pace.py  selection.py  data.py  train.py     core method and score interface
-experts/build_contract.py                    query contracts from a graph
-experts/kon/export_kon_scores.py             semantic expert scores
-experts/lbmkgc/export_lbmkgc_scores.py       structural expert scores
-scripts/00..03_*.sh                          one launcher per stage
-configs/{DB15K,MKG-W,MKG-Y}.yaml             expert settings
-docs/RESULTS.md                              reproduction map
-```
-
-The pipeline is `contracts → expert scores → controller`. See
-`docs/RESULTS.md` for the exact command per stage and `experts/README.md` for
-the expert-side requirements.
+| File | Purpose |
+| --- | --- |
+| `profiling.py` | Fixed Fourier features, local candidate selection and profile encoder |
+| `pace.py` | Query alignment, bounded controller, negatives, fusion and inference |
+| `selection.py` | Training-query anchor selection and ranking metrics |
+| `data.py` | Score and query-contract loading |
+| `train.py` | Joint encoder/controller training and filtered evaluation |
+| `experts/` | Frozen K-ON and LBMKGC score exporters and contract builder |
+| `configs/` | Expert configuration templates |
+| `scripts/` | Contract, score-export and main-training launchers |
+| `examples/make_toy_data.py` | Synthetic data for a small execution check |
 
 ## Environment
 
-Python 3.10 or newer. The research environment used Python 3.11.15,
-PyTorch 2.7.0 and CUDA 12.6. Install PyTorch appropriate for your CUDA
-runtime (or CPU), then install the dependencies:
+Use Python 3.10 or newer. Install the core dependencies with
 
 ```bash
-pip install -r requirements.txt
+python -m pip install "numpy>=1.24" "torch>=2.0"
 ```
 
-`numpy` and `torch` are all the controller needs. The remaining entries
-(`pyyaml`, `easydict`, `transformers`, `peft`) are used only by the two expert
-score exporters; skip them if you already have exported scores.
+`requirements.txt` also lists the dependencies used by the expert exporters.
+Expert implementations, pretrained weights, datasets and exported score
+matrices must be obtained separately. See `experts/README.md` for export
+commands and the external code expected by each adapter.
 
-## Input scores
+## Score interface
 
-Export scores from any frozen semantic and structural expert pair. Use
-identical entity IDs, candidate-column order, query-row order and score
-orientation (higher is better). For every dataset, provide:
+Both predictors must use the same query order, candidate entity IDs and
+candidate columns, with larger scores indicating better candidates.
 
 ```text
-data/DB15K/
-  train_head/{semantic.npy,structural.npy,contract.npz}
-  train_tail/{semantic.npy,structural.npy,contract.npz}
-  test_head/{semantic.npy,structural.npy,contract.npz}
-  test_tail/{semantic.npy,structural.npy,contract.npz}
+data/{dataset}/{split}_{direction}/
+    semantic.npy
+    structural.npy
+    contract.npz
 ```
 
-Both score arrays are finite float matrices of shape `[queries, entities]`.
-Their scores are loaded with memory mapping and processed in row batches.
-Each `contract.npz` has three integer arrays:
+`split` is `train` or `test`. `direction` is `head` or `tail`.
 
-| Array | Shape | Meaning |
+| Field | Shape | Meaning |
 | --- | --- | --- |
-| `target` | `[queries]` | Current correct entity ID for each query |
-| `filter_offsets` | `[queries+1]` | CSR offsets into `filter_ids`, starting at zero |
-| `filter_ids` | `[excluded answers]` | Other known correct entity IDs to exclude per query |
+| `semantic.npy` | `[queries, candidates]` | Finite raw semantic scores |
+| `structural.npy` | `[queries, candidates]` | Finite raw structural scores |
+| `target` in the contract | `[queries]` | Current target entity ID |
+| `filter_offsets` in the contract | `[queries + 1]` | Offsets into the flattened exclusion list |
+| `filter_ids` in the contract | `[excluded answers]` | Other known answer IDs to exclude |
 
-The current target must remain outside its filter list. Both experts use
-exactly the same filter. The filter list must be prepared for the intended
-training or evaluation protocol by the data exporter; this code does not
-infer which graph splits should contribute known answers. At least two
-legal candidates must remain. Query order is head queries followed by tail
-queries. Raw datasets, expert implementations, score caches and pretrained
-weights are not bundled; obtain the experts and benchmark data separately
-and export their scores to this interface.
+The target must remain outside its exclusion list. Both predictors receive
+the same exclusions before alignment and profiling. Each query must retain
+at least two legal candidates. Stored outputs concatenate head queries and
+then tail queries. The contract builder records its chosen filter source.
+Choose that source for the intended experiment and preserve it when comparing
+methods. The supplied contract launcher uses training facts for training
+queries and all known facts for filtered test evaluation.
 
-## Train and evaluate
+## Main experiment
+
+The pipeline is contract construction, frozen-score export, then PACE fitting.
+The supplied shell scripts expose paths through environment variables.
+
+```bash
+bash scripts/00_build_contracts.sh
+bash scripts/01_export_kon_scores.sh
+bash scripts/02_export_lbmkgc_scores.sh
+bash scripts/03_train_pace.sh
+```
+
+Configure the expert roots and checkpoint paths described in
+`experts/README.md` before exporting scores. The expert YAML files are
+templates. Set their base language model path to the actual model used by the
+frozen checkpoint before running the exporters. For already-exported scores, run
 
 ```bash
 python train.py --data-root data --dataset DB15K --output-dir outputs/DB15K --device cuda:0
 ```
 
-By default the fixed anchor is selected on training queries over
-`0.0, 0.1, ..., 1.0`. The original selection utility averages MRR and
-Hits@1/3/10, with MRR, Hits@1 and smaller alpha used to break ties.
-To use an explicit anchor and radius, pass `--anchor-alpha` and
-`--gate-radius`. Without an explicit radius it is
-`min(0.2, alpha0, 1-alpha0)`. Explicit radii are not silently clipped:
-convex fusion requires `0 <= alpha0-radius` and `alpha0+radius <= 1`.
+The anchor is selected using training queries over `0.0, 0.1, ..., 1.0`.
+The selection utility averages MRR and Hit@1/3/10, breaking ties by MRR,
+Hit@1 and then the smaller weight. To use an explicitly fixed anchor,
+pass `--anchor-alpha`. The manuscript configurations are
 
-Features preserve the original code order:
-`[semantic margin, structural margin, absolute margin difference,
-top-1 agreement, absolute top-1 score difference]`.
-Dispersion features are not controller inputs in this five-statistic variant.
-Feature means and standard deviations are fitted on training queries and reused
-at evaluation. The structural weight is `alpha0 + radius * tanh(MLP(features))`.
+| Dataset | Anchor | Radius |
+| --- | --- | --- |
+| DB15K | 0.6 | 0.2 |
+| MKG-W | 0.7 | 0.3 |
+| MKG-Y | 0.8 | 0.2 |
 
-`--features 7` switches the profile to the seven-statistic vector written in the
-manuscript, `[m_K, m_L, d_K, d_L, |m_K-m_L|, a, |t_K-t_L|]`, where `d_K` and
-`d_L` are zero-filled sample deviations of the aligned score vectors. The
-controller then has 7 inputs and 145 parameters instead of 5 and 113.
+The main launcher selects each anchor on its training scores and supplies the
+listed dataset radius. An incompatible anchor/radius pair raises an error.
+A single direct invocation defaults to radius `min(0.2, alpha0, 1-alpha0)`.
+For example, to set the MKG-W manuscript configuration explicitly, use
 
-The shared other-answer filter is applied before score alignment and
-feature construction, preserving the original experiment protocol.
+```bash
+python train.py --data-root data --dataset MKG-W --anchor-alpha 0.7 --gate-radius 0.3 --output-dir outputs/MKG-W --device cuda:0
+```
 
-Two training-negative rules are available:
+Defaults are Adam, 80 epochs, learning rate 0.001, weight decay 0.0001,
+batch size 4096, ranking temperature 0.2 and anchor penalty 0.05.
+The launcher uses seeds 20260904, 20260905 and 20260906.
+Output directories must be new, which keeps earlier run outputs available.
 
-- `--negative-rule structural_historical` (default): the structural expert's
-  top-1 candidate, falling back to its runner-up when both experts agree on
-  top-1. This reproduces the reported tables.
-- `--negative-rule anchor_hard`: the highest-scoring legal non-target entity
-  under fixed anchor fusion, with the lowest entity ID breaking score ties.
+The training cache contains the Fourier coordinates, local tokens, masks and
+two target-negative gaps. Encoder outputs are recomputed during optimization.
+At evaluation, the learned weight is applied to the complete legal candidate
+set. Test labels are used for evaluation and contract construction, while the
+profile and controller receive scores and the shared candidate mask.
 
-Both rules exclude the target and keep the negative fixed during a fit, so the
-two recipes differ only in which legal non-target supplies the margin.
-
-Defaults: Adam, 80 epochs, learning rate 0.001, weight decay 0.0001,
-batch size 4096, ranking-loss temperature 0.2, and anchor penalty 0.05.
-Evaluation uses pessimistic ties. MRR and Hits in `metrics.json` are
-fractions; multiply by 100 for percentage-style tables.
-
-Each run writes its controller, standardization statistics, configuration,
-test ranks and fusion weights under the requested output directory.
-These generated files are excluded from version control.
+Each run writes `controller.pt`, `metrics.json`, `train_negative_ids.npy`,
+`test_ranks.npy`, `test_alpha.npy` and `anchor_test_ranks.npy`.
+Metrics use fractions, so multiply by 100 for the manuscript table format.
+Ranks use pessimistic ties. `metrics.json` records the selected anchor, radius,
+negative rule, architecture and training settings. Checkpoints also contain
+the actual Fourier frequencies and phases.
 
 ## Small CPU example
 
+Run from the repository root with unused output paths
+
 ```bash
 python examples/make_toy_data.py --output data/Toy
-python train.py --data-root data --dataset Toy --output-dir outputs/toy --device cpu --epochs 2 --anchor-alpha 0.6 --gate-radius 0.2
+python train.py --data-root data --dataset Toy --anchor-alpha 0.6 --gate-radius 0.2 --output-dir outputs/toy --device cpu --epochs 2
 ```
 
-This checks the input interface and training/evaluation path using synthetic
-scores; it is not a benchmark result.
+This checks the data interface and training path using synthetic scores.
+Benchmark reproduction additionally requires the corresponding frozen expert
+checkpoints, score exports, query contracts and candidate mappings.
 
-## Inference API
+## Inference
 
-`pace.predict_scores` accepts a controller, two score tensors, training-fitted
-feature statistics and the fixed anchor/radius. It returns fused scores
-and query-wise weights without target labels. For filtered evaluation,
-use `train.py`'s evaluation path with the appropriate query contracts.
+```python
+from pace import load_checkpoint, predict_scores
+
+model, config = load_checkpoint("outputs/toy/controller.pt", device="cpu")
+fused_scores, structural_weights = predict_scores(model, semantic, structural)
+```
+
+The two inputs are score tensors on the model's device. Excluded candidates
+may be represented by `-inf` in both tensors. The inference API uses scores
+and the shared mask without target labels. When computing filtered benchmark
+metrics, construct the evaluation exclusions separately as in `train.py`.
 
 ## Release scope
 
-This archive contains the PACE method, the score-based training interface and
-the expert score exporters for the two experts used in the paper. It contains
-no benchmark outputs, logs, checkpoints, expert weights, datasets, cluster
-configuration or repository history.
-
-Ablation, sensitivity and inference-overhead studies are not included. The
-released scope is the main comparison: the learned controller against fixed
-fusion under a shared frozen score cache.
-
-Expert training and checkpoint selection are outside this release: the two
-exporters consume frozen checkpoints and only write candidate score matrices.
-See `experts/README.md`.
+This package contains the current distributional/geometric PACE method and
+the main frozen-score training workflow. It includes external-expert adapters
+and configuration templates. It excludes datasets, checkpoints, cached scores,
+experiment logs, ablation launchers, sensitivity sweeps and efficiency studies.
+It contains no benchmark result claims generated by the synthetic example.

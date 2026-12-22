@@ -1,33 +1,10 @@
-"""PACE controller and score operations.
-
-Expert order is semantic, structural. Alpha is the structural weight.
-The five input features retain the training code's original ordering; the
-seven-statistic variant adds the two zero-filled dispersion statistics that
-the manuscript writes in ``phi(q)``.
-"""
-from __future__ import annotations
+"""PACE fusion of frozen predictor scores using distributional and geometric profiles."""
+import math
 import numpy as np
 import torch
 from torch import nn
+from profiling import DGLPEncoder, rff_parameters, score_profile
 
-FEATURE_NAMES = (
-    "semantic_margin", "structural_margin", "margin_difference",
-    "top1_agreement", "top1_score_difference",
-)
-
-# Manuscript ``phi(q) = [m_K, m_L, d_K, d_L, |m_K-m_L|, a, |t_K-t_L|]``.
-# Column 2/3 are the zero-filled dispersions, so the first five columns are
-# not in the order used by the five-feature variant.
-FEATURE_NAMES_SEVEN = (
-    "semantic_margin", "structural_margin", "semantic_dispersion",
-    "structural_dispersion", "margin_difference", "top1_agreement",
-    "top1_score_difference",
-)
-
-# Columns of the seven-statistic vector that the five-feature variant keeps.
-FIVE_OF_SEVEN = (0, 1, 4, 5, 6)
-
-FEATURE_NAMES_BY_COUNT = {5: FEATURE_NAMES, 7: FEATURE_NAMES_SEVEN}
 
 class Gate(nn.Module):
     def __init__(self, d, architecture="bounded-mlp"):
@@ -56,42 +33,6 @@ def align_block(k, l):
         aligned.append(torch.where(finite,z,torch.full_like(z,-torch.inf)))
     return aligned[0],aligned[1]
 
-def profile(k, l, features=5):
-    """Prediction-time statistics of the two aligned score vectors.
-
-    ``features=5`` keeps ``[m_K, m_L, |m_K-m_L|, a, |t_K-t_L|]``.
-    ``features=7`` returns the manuscript vector with ``d_K`` and ``d_L``
-    inserted at positions 2 and 3.  Masked candidates are zero-filled for the
-    dispersion term only, and stay excluded everywhere else.
-    """
-    kv, ki = k.topk(2, 1)
-    lv, li = l.topk(2, 1)
-    km, lm = kv[:, 0] - kv[:, 1], lv[:, 0] - lv[:, 1]
-    agree = (ki[:, 0] == li[:, 0]).float()
-    if features == 5:
-        return torch.stack((km, lm, (km - lm).abs(), agree,
-                            (kv[:, 0] - lv[:, 0]).abs()), 1)
-    if features == 7:
-        kd = torch.nan_to_num(k, neginf=0.0).std(1)
-        ld = torch.nan_to_num(l, neginf=0.0).std(1)
-        return torch.stack((km, lm, kd, ld, (km - lm).abs(), agree,
-                            (kv[:, 0] - lv[:, 0]).abs()), 1)
-    raise ValueError(f"unsupported feature count: {features}")
-
-def select_features(seven, features=5):
-    """Slice a seven-statistic tensor down to the requested variant."""
-    if features == 7:
-        return seven
-    if features == 5:
-        return seven[:, list(FIVE_OF_SEVEN)]
-    raise ValueError(f"unsupported feature count: {features}")
-
-def fused_scores(k, l, alpha):
-    # Avoid 0 * -inf at alpha endpoints and exclude masks for extrapolation too.
-    valid = torch.isfinite(k) & torch.isfinite(l)
-    s = (1 - alpha) * k + alpha * l
-    return torch.where(valid, s, torch.full_like(s, -torch.inf))
-
 def ranks(scores, targets):
     target = scores.gather(1, targets[:, None])
     if not torch.isfinite(target).all():
@@ -111,37 +52,75 @@ def filter_block(x, contract, start):
         x[torch.as_tensor(rows, device=x.device),
           torch.as_tensor(ids, dtype=torch.long, device=x.device)] = -torch.inf
 
-def negatives(k, l, target, anchor, rule):
-    kn, ln = k.clone(), l.clone()
-    kn.scatter_(1, target[:, None], -torch.inf)
-    ln.scatter_(1, target[:, None], -torch.inf)
-    if rule == 'anchor_hard':
-        best, neg = fused_scores(kn, ln, anchor).max(1, keepdim=True)
-        assert torch.isfinite(best).all()
-    elif rule == 'structural_historical':
-        ki, li = kn.topk(2, 1).indices, ln.topk(2, 1).indices
-        neg = torch.where(ki[:, :1] == li[:, :1], li[:, 1:2], li[:, :1])
-    else:
-        raise ValueError(rule)
-    assert (neg[:, 0] != target).all()
-    assert torch.isfinite(k.gather(1, neg)).all() and torch.isfinite(l.gather(1, neg)).all()
-    gaps = torch.cat((k.gather(1, target[:, None]) - k.gather(1, neg),
-                      l.gather(1, target[:, None]) - l.gather(1, neg)), 1)
-    return neg[:, 0], gaps
+
+def validate_interval(anchor, radius):
+    if not all(math.isfinite(value) for value in (anchor, radius)):
+        raise ValueError("Anchor and radius must be finite")
+    if radius < 0 or anchor - radius < -1e-12 or anchor + radius > 1 + 1e-12:
+        raise ValueError("The bounded interval must lie within [0, 1]")
 
 
-@torch.inference_mode()
-def predict_scores(model, semantic, structural, mean, std, anchor, radius,
-                   features=5):
-    """Fuse a shared candidate set without targets or ground-truth labels.
+def fused_scores(semantic, structural, alpha):
+    valid = torch.isfinite(semantic) & torch.isfinite(structural)
+    safe_semantic = semantic.masked_fill(~valid, 0)
+    safe_structural = structural.masked_fill(~valid, 0)
+    fused = (1 - alpha) * safe_semantic + alpha * safe_structural
+    return fused.masked_fill(~valid, -torch.inf)
 
-    Inputs are [queries, candidates] tensors, with identical candidate indexing.
-    Any pre-existing candidate mask must be shared by both tensors.
-    """
+
+def negatives(semantic, structural, target, anchor):
+    scores = fused_scores(semantic, structural, anchor)
+    scores.scatter_(1, target[:, None], -torch.inf)
+    negative = scores.argmax(1, keepdim=True)
+    if not torch.isfinite(scores.gather(1, negative)).all():
+        raise ValueError("Each training query needs a legal non-target candidate")
+    gaps = torch.cat([values.gather(1, target[:, None]) - values.gather(1, negative)
+                      for values in (semantic, structural)], dim=1)
+    return negative[:, 0], gaps
+
+
+class PACE(nn.Module):
+    def __init__(self, anchor, radius):
+        super().__init__()
+        validate_interval(anchor, radius)
+        self.anchor = float(anchor)
+        self.radius = float(radius)
+        self.gate = Gate(64, "bounded-mlp")
+        self.encoder = DGLPEncoder()
+        omega, phase = rff_parameters()
+        self.register_buffer("omega", omega)
+        self.register_buffer("phase", phase)
+
+    def cache(self, semantic, structural):
+        values = score_profile(semantic, structural, self.anchor, self.omega, self.phase)[0]
+        return {name: values[name] for name in ("global_vec", "tokens", "mask")}
+
+    def forward(self, cached):
+        return self.gate(self.encoder.encode(cached), self.anchor, self.radius, True)
+
+
+@torch.no_grad()
+def predict_scores(model, semantic, structural):
+    if semantic.ndim != 2 or semantic.shape != structural.shape:
+        raise ValueError("Scores must have equal [queries, candidates] shapes")
+    valid_semantic = torch.isfinite(semantic)
+    valid_structural = torch.isfinite(structural)
+    if not torch.equal(valid_semantic, valid_structural):
+        raise ValueError("Both predictors must share the candidate mask")
+    if (valid_semantic.sum(1) < 2).any():
+        raise ValueError("Each query needs at least two legal candidates")
     model.eval()
-    k, l = align_block(semantic, structural)
-    phi = profile(k, l, features)
-    mean = torch.as_tensor(mean, dtype=phi.dtype, device=phi.device)
-    std = torch.as_tensor(std, dtype=phi.dtype, device=phi.device)
-    alpha = model((phi - mean) / std, anchor, radius, True)
-    return fused_scores(k, l, alpha[:, None]), alpha
+    semantic, structural = align_block(semantic, structural)
+    alpha = model(model.cache(semantic, structural))
+    return fused_scores(semantic, structural, alpha[:, None]), alpha
+
+
+def load_checkpoint(path, device="cpu"):
+    payload = torch.load(path, map_location=device, weights_only=True)
+    config = payload["config"]
+    if config.get("profile") != "distributional_geometric":
+        raise ValueError("This loader requires a distributional/geometric PACE checkpoint")
+    model = PACE(config["anchor_alpha"], config["gate_radius"]).to(device)
+    model.load_state_dict(payload["state_dict"])
+    model.eval()
+    return model, config
